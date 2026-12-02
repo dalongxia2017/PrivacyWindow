@@ -10,7 +10,7 @@ final class AppController {
     private let hotKeys = HotKeyController()
     private var registeredHotKey: HotKey?
     private let stageMonitor = StageManager.Monitor()
-    private var timer: Timer?
+    private let clock = FrameClock()
 
     /// 调试/测试参数。只在命令行显式传入时生效，正常双击启动时全部为 nil / false。
     private let mouseOverride: MouseOverride?
@@ -46,17 +46,18 @@ final class AppController {
         hotKeys.onPress = { [weak self] in self?.settings.toggleEnabled() }
         applyDebugOverrides()
         registerHotKey(alertOnError: false)
-        scheduleTimer()
+        restartClock()
         if selfcheck { scheduleSelfcheck() }
     }
 
-    var pollInterval: TimeInterval { settings.enabled ? 1.0 / 60 : 0.25 }
+    /// 期望的 tick 间隔：开着时跟显示刷新走（120 Hz 屏就是 8.3 ms 一次），关掉时降到 4 Hz。
+    var tickInterval: TimeInterval { settings.enabled ? 1.0 / 120 : 0.25 }
 
-    private func scheduleTimer() {
-        timer?.invalidate()
-        let timer = Timer(timeInterval: pollInterval, repeats: true) { [weak self] _ in self?.tick() }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+    /// 按 `tickInterval` 起帧时钟；间隔没变就不重建，避免改设置时跳一帧。
+    private func restartClock() {
+        let wanted = tickInterval
+        if clock.isRunning, abs(clock.interval - wanted) < 0.001 { return }
+        clock.start(interval: wanted) { [weak self] now in self?.tick(now: now) }
     }
 
     func showSettings() {
@@ -106,6 +107,8 @@ final class AppController {
             case "invertWhitelist": settings.invertWhitelist = flag
             case "idleTimeout": if let v = number { settings.idleTimeout = v }
             case "keyActivity": IdleTracker.keyboardActivityEnabled = flag
+            case "clock": FrameClock.allowDisplayLink = value != "timer"
+            case "feather": if let v = number { settings.feather = v }
             // `disableScreenAt=x;y`：关掉包含这个 CG 坐标的显示器
             case "disableScreenAt":
                 let xy = value.split(separator: ";").compactMap { Double($0) }
@@ -146,31 +149,27 @@ final class AppController {
                 "selfcheck: statusItem \(self.menuBar?.statusItemFrame.map { "\(Int($0.width))x\(Int($0.height))@\(Int($0.minX)),\(Int($0.minY))" } ?? "missing")",
                 "selfcheck: overlayWindows \(self.overlays.overlayWindowCount)",
                 "selfcheck: overlayIgnoresMouse \(self.overlays.allIgnoreMouse)",
+                "selfcheck: clock \(self.clock.kind.rawValue) \(Int((self.clock.interval * 1000).rounded()))ms",
                 "selfcheck: hotkey \(self.hotKeyState)",
                 "selfcheck: launchAtLogin \(self.launchAtLoginState)",
                 "selfcheck: screens \(self.settingsWindow.debugScreenChecks())",
                 "selfcheck: idle \(self.settings.idleTimeout > 0 ? IdleTimeout.title(for: self.settings.idleTimeout) : "off")",
                 "selfcheck: idleControls \(self.settingsWindow.debugIdleControls)",
             ]
-            // 设置窗口必须永远清晰：真实窗口列表 + 本帧的焦点算一遍，盖到它身上的面积应为 0。
-            // 对照：同样的列表不带 alwaysClearIDs（= 旧版的行为），面积应大于 0，否则这项检查什么也证明不了
+            // 设置窗口必须永远清晰：真实窗口列表 + 本帧的焦点算一遍，落在清晰区域里的面积应等于它自己的面积。
+            // 遮罩是一整层，只有清晰区域是洞，所以“落在洞里多少”就是“清晰多少”。
             if let rect = self.settingsWindow.alwaysClearRect {
                 let mouse = self.mouseOverride?.current ?? Geometry.nsToCG(NSEvent.mouseLocation, mainHeight: Geometry.mainCG.height)
-                var results: [String] = []
-                for clear in [true, false] {
-                    let list = WindowSnapshot.fetch(ownPID: ProcessInfo.processInfo.processIdentifier,
-                                                    whitelist: Set(self.settings.whitelist), blacklist: Set(self.settings.blacklist),
-                                                    invertWhitelist: self.settings.invertWhitelist,
-                                                    alwaysClearIDs: clear ? self.settingsWindow.alwaysClearWindowIDs : [])
-                    let focus = HitTest.candidate(windows: list, at: mouse)?.id
-                    let covered = OverlayLayout.regions(windows: list, focus: focus).values.flatMap { $0 }
-                    let area = covered.reduce(CGFloat(0)) { sum, r in
-                        let hit = r.intersection(rect)
-                        return sum + (hit.isNull ? 0 : hit.width * hit.height)
-                    }
-                    results.append(clear ? (area == 0 ? "ok" : "covered:\(Int(area))") : "control:\(Int(area))")
-                }
-                lines.append("selfcheck: settingsWindowClear \(results.joined(separator: " "))")
+                let list = WindowSnapshot.fetch(ownPID: ProcessInfo.processInfo.processIdentifier,
+                                                whitelist: Set(self.settings.whitelist), blacklist: Set(self.settings.blacklist),
+                                                invertWhitelist: self.settings.invertWhitelist,
+                                                alwaysClearIDs: self.settingsWindow.alwaysClearWindowIDs)
+                let focus = HitTest.candidate(windows: list, at: mouse)?.id
+                let clearRects = ClearRegion.rects(windows: list, focus: focus)
+                let clearArea = ClearRegion.covered(clearRects, by: rect)
+                let full = rect.width * rect.height
+                lines.append("selfcheck: settingsWindowClear \(clearArea >= full - 1 ? "ok" : "covered:\(Int(full - clearArea))") "
+                             + "focus:\(focus.map(String.init) ?? "nil") holes:\(clearRects.count) redraws:\(self.overlays.debugCounts.items)")
             }
             if let content = self.settingsWindow.window.contentView, content.subviews.first is NSStackView {
                 let fit = content.fittingSize
@@ -204,11 +203,12 @@ final class AppController {
             overlays.hideAll()
         }
         registerHotKey(alertOnError: true)
-        scheduleTimer()
+        restartClock()
     }
 
     @objc private func screensChanged() {
         overlays.rebuildScreens()
+        clock.restart()
         settingsWindow.screensChanged()
     }
 
@@ -235,7 +235,7 @@ final class AppController {
                                            whitelist: Set(settings.whitelist), blacklist: Set(settings.blacklist),
                                            invertWhitelist: settings.invertWhitelist,
                                            alwaysClearIDs: settingsWindow.alwaysClearWindowIDs)
-        let existing = Set(windows.filter { !$0.alwaysClear }.map(\.id))
+        let existing = Set(windows.filter { !$0.alwaysClear && !$0.ignored }.map(\.id))
 
         var candidate = HitTest.candidate(windows: windows, at: mouse)?.id
         // 鼠标在桌面 / 菜单栏 / Dock / 黑名单窗口上：保持上一个焦点窗口清晰

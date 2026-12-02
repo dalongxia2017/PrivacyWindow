@@ -100,6 +100,8 @@ final class SettingsStore {
     var pauseOnStageManager: Bool { didSet { save(pauseOnStageManager, "pauseOnStageManager") } }
     /// 低性能模式：不用毛玻璃，只盖一层暗色遮罩
     var lowPower: Bool { didSet { save(lowPower, "lowPower") } }
+    /// 清晰区域边缘的羽化宽度（pt）。0 = 硬边；默认 12，让焦点窗口的边界不那么生硬
+    var feather: Double { didSet { save(feather, "feather") } }
     /// 不做覆盖的屏幕（显示器 id）
     var disabledScreens: [CGDirectDisplayID] { didSet { save(disabledScreens.map(Int.init), "disabledScreens") } }
     var hotkeyEnabled: Bool { didSet { save(hotkeyEnabled, "hotkeyEnabled") } }
@@ -130,6 +132,7 @@ final class SettingsStore {
         pauseOnFullscreen = get("pauseOnFullscreen") as? Bool ?? true
         pauseOnStageManager = get("pauseOnStageManager") as? Bool ?? true
         lowPower = get("lowPower") as? Bool ?? false
+        feather = min(40, max(0, get("feather") as? Double ?? 12))
         disabledScreens = (get("disabledScreens") as? [Int] ?? []).map { CGDirectDisplayID($0) }
         hotkeyEnabled = get("hotkeyEnabled") as? Bool ?? true
         idleTimeout = IdleTimeout.normalized(get("idleTimeout") as? Double ?? 0)

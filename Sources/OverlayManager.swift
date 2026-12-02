@@ -1,102 +1,13 @@
 import AppKit
 
-/// 覆盖层圆角用的九宫格 mask 图，只需要生成一次。
-enum RoundedMask {
-    static let radius: CGFloat = 10
-
-    static let image: NSImage = {
-        let edge = radius * 2 + 4
-        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
-            NSColor.white.setFill()
-            NSBezierPath(roundedRect: rect.insetBy(dx: 1, dy: 1), xRadius: radius, yRadius: radius).fill()
-            return true
-        }
-        image.capInsets = NSEdgeInsets(top: radius + 2, left: radius + 2, bottom: radius + 2, right: radius + 2)
-        image.resizingMode = .stretch
-        return image
-    }()
-}
-
-/// 一块覆盖区域：毛玻璃 + 可选暗化。
-final class OverlayItem {
-    let blur = NSVisualEffectView(frame: .zero)
-    let dim = NSView(frame: .zero)
-    private(set) var fadingOut = false
-    private let settings: SettingsStore
-
-    init(settings: SettingsStore) {
-        self.settings = settings
-
-        blur.wantsLayer = true
-        blur.blendingMode = .behindWindow
-        blur.state = .active
-        blur.maskImage = RoundedMask.image
-
-        dim.wantsLayer = true
-        dim.layer?.backgroundColor = NSColor.black.cgColor
-        dim.layer?.cornerRadius = RoundedMask.radius
-        dim.layer?.cornerCurve = .continuous
-        dim.layer?.masksToBounds = true
-
-        applySettings(settings)
-    }
-
-    var frame: CGRect {
-        get { blur.frame }
-        set {
-            // 窗口移动/缩放时直接设 frame，不做动画，避免毛玻璃滞后于窗口
-            if blur.frame != newValue {
-                blur.frame = newValue
-                dim.frame = newValue
-            }
-        }
-    }
-
-    func applySettings(_ s: SettingsStore) {
-        blur.material = s.material.effect
-        blur.isHidden = s.lowPower          // 低性能模式：不用毛玻璃，只留暗色遮罩
-        if !isAnimating() { dim.alphaValue = CGFloat(s.overlayDimAlpha) }
-    }
-
-    private func isAnimating() -> Bool {
-        (blur.layer?.animationKeys()?.isEmpty == false) || (dim.layer?.animationKeys()?.isEmpty == false)
-    }
-
-    /// 淡入到完全遮盖（t = 1）或淡出到透明（t = 0）
-    func fade(to t: CGFloat, completion: (() -> Void)? = nil) {
-        fadingOut = t < 1
-        let duration = settings.animationDuration
-        let dimTarget = CGFloat(settings.overlayDimAlpha) * t
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = duration
-            self.blur.animator().alphaValue = t
-            self.dim.animator().alphaValue = dimTarget
-        }, completionHandler: completion)
-    }
-
-    /// 停在当前显示值，取消进行中的动画
-    func cancelAnimations() {
-        stop(blur)
-        stop(dim)
-        fadingOut = false
-    }
-
-    private func stop(_ view: NSView) {
-        let shown = view.layer?.presentation()?.opacity ?? Float(view.alphaValue)
-        view.layer?.removeAllAnimations()
-        view.alphaValue = CGFloat(shown)
-    }
-
-    func addTo(_ parent: NSView) {
-        parent.addSubview(blur)
-        parent.addSubview(dim)
-    }
-
-    func removeFromSuperview() {
-        blur.removeFromSuperview()
-        dim.removeFromSuperview()
-    }
-}
+// 覆盖层的做法：每块屏幕一整层 `NSVisualEffectView`（铺满），用一张低分辨率遮罩决定哪里模糊。
+// 遮罩里不透明 = 模糊，透明 = 清晰。清晰区域只有三类：鼠标悬停的焦点窗口、不处理的窗口（白名单、太小的窗口等）、
+// 永远清晰的窗口（设置窗口）。前两类只把**露出来**的部分当洞，否则压在它们上面的窗口会跟着清晰。
+//
+// 为什么不是“给每个被遮窗口算几块”：
+// 那样要按 z 序做矩形减法，把窗口切成一条条“方砖”，窗口一露一挡块数就变，覆盖层跟着重建，
+// 拖窗口时一闪一闪；切换桌面时窗口在滑、覆盖层不滑，残留的方块盖不住新桌面。
+// 一整层永远铺满屏幕，这些问题从几何上就不存在：只会改变“哪里是洞”。
 
 enum RegionMath {
     /// `rect` 减去若干 `holes` 之后剩下的矩形（互不重叠，覆盖原区域）。
@@ -132,36 +43,162 @@ enum RegionMath {
     }
 }
 
-/// 纯计算：每个窗口露在外面、需要遮盖的矩形。
-enum OverlayLayout {
-    /// `windows` 是 z 序（前 → 后）；`focus` 是保持清晰的窗口 id。
-    /// 被遮窗口伸到别的窗口下面的那部分不能盖：盖了会把上面那个窗口也糊掉。
-    /// 所以每个窗口只遮“自己的矩形 减去 z 序在它上面的所有窗口”。焦点窗口不算被遮，
-    /// 但它的矩形同样要从下面的窗口里挖掉。`alwaysClear` 的窗口（设置窗口）永远算洞，不管它在 z 序的哪一层：
-    /// 盖在它上面的普通窗口自己照常被遮（它们是焦点时本来就清晰），所以不会因此漏出清晰的一块。
-    static func regions(windows: [WindowInfo], focus: CGWindowID?) -> [CGWindowID: [CGRect]] {
-        var holes: [CGRect] = []
-        var regions: [CGWindowID: [CGRect]] = [:]
-        for w in windows {
-            if w.alwaysClear || (w.id == focus && !w.pinned) {   // 焦点窗口和设置窗口都只挖洞、不盖
-                holes.append(w.bounds)
-            } else {
-                regions[w.id] = RegionMath.subtract(w.bounds, holes)
-                holes.append(w.bounds)
+// MARK: - 清晰区域
+
+enum ClearRegion {
+    /// 应该保持清晰的矩形（CG 全局坐标，z 序前 → 后）：焦点窗口 + `alwaysClear` 的窗口。
+    /// 黑名单窗口即使被当成焦点也不清晰（`pinned`），由调用方保证不会传进来；这里再防一次。
+    static func rects(windows: [WindowInfo], focus: CGWindowID?) -> [CGRect] {
+        // z 序前 → 后：排在前面的窗口盖在后面的上面
+        var clear: [CGRect] = []
+        for (index, window) in windows.enumerated() {
+            if window.alwaysClear {
+                clear.append(window.bounds)
+            } else if window.ignored || (window.id == focus && !window.pinned) {
+                // 焦点窗口和不处理的窗口只把**露出来**的部分当洞。如果整块矩形都挖掉，
+                // 压在它上面的别的窗口会跟着清晰（实测：焦点是几乎铺满屏幕的窗口时，上面的小窗全漏了）。
+                clear.append(contentsOf: RegionMath.subtract(window.bounds, windows[..<index].map(\.bounds)))
             }
         }
-        return regions
+        return clear
+    }
+
+    /// `rect` 落在这些清晰矩形里的面积。矩形之间可能重叠，所以按 x 切成不重叠的竖条再累加。
+    static func covered(_ rects: [CGRect], by rect: CGRect) -> CGFloat {
+        let clipped = rects.map { $0.intersection(rect) }.filter { !$0.isNull }
+        guard !clipped.isEmpty else { return 0 }
+        let edges = Set(clipped.flatMap { [$0.minX, $0.maxX] }).sorted()
+        var total: CGFloat = 0
+        for i in 0..<(edges.count - 1) {
+            let x0 = edges[i], x1 = edges[i + 1]
+            guard x1 > x0 else { continue }
+            // 每一竖条里，被覆盖的 y 区间并集长度
+            let spans = clipped.filter { $0.minX <= x0 && $0.maxX >= x1 }.map { ($0.minY, $0.maxY) }.sorted { $0.0 < $1.0 }
+            var length: CGFloat = 0, currentMinY: CGFloat = -1, currentMaxY: CGFloat = -1
+            for (y0, y1) in spans {
+                if y0 > currentMaxY {
+                    length += currentMaxY - currentMinY
+                    currentMinY = y0; currentMaxY = y1
+                } else {
+                    currentMaxY = max(currentMaxY, y1)
+                }
+            }
+            length += currentMaxY - currentMinY
+            total += (x1 - x0) * length
+        }
+        return total
+    }
+
+    /// 几何是否变了。亚像素级的抖动不值得重画遮罩。
+    static func isSame(_ a: [CGRect], _ b: [CGRect], tolerance: CGFloat = 0.5) -> Bool {
+        guard a.count == b.count else { return false }
+        for (x, y) in zip(a, b) {
+            if abs(x.minX - y.minX) > tolerance || abs(x.minY - y.minY) > tolerance
+                || abs(x.width - y.width) > tolerance || abs(x.height - y.height) > tolerance {
+                return false
+            }
+        }
+        return true
     }
 }
 
-/// 每块屏幕一个：一个鼠标穿透的全屏透明窗口 + 若干覆盖区域。
+// MARK: - 遮罩位图
+
+/// 把“整屏不透明 + 若干透明洞”画成一张小图。位图坐标 = 屏幕本地坐标（原点左下）× scale。
+///
+/// 只用 CPU 和一个字节数组，不走 Core Image：`--selftest` 这种没有窗口的进程里初始化 Metal 会崩
+/// （`_MTLBinaryArchive` 里的断言），而且 450×292 的图手写盒式模糊只要零点几毫秒。
+enum MaskRenderer {
+    /// 遮罩分辨率相对屏幕点数的比例。1/4 时 1800×1169 的屏只有 450×292 像素。
+    static let scale: CGFloat = 0.25
+    /// 生成的位图：只有 alpha 通道，255 = 模糊，0 = 清晰
+    private(set) static var lastImage: CGImage?
+
+    static func image(screenSize: CGSize, holes: [CGRect], feather: CGFloat) -> CGImage? {
+        let width = max(1, Int((screenSize.width * scale).rounded()))
+        let height = max(1, Int((screenSize.height * scale).rounded()))
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                      space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue) else { return nil }
+        // alphaOnly 位图只有 alpha 通道：填任何不透明颜色 = 不透明；.clear = 透明
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setBlendMode(.clear)
+        for hole in holes {
+            context.fill(CGRect(x: hole.minX * scale, y: hole.minY * scale,
+                                width: hole.width * scale, height: hole.height * scale))
+        }
+        let radius = Int((feather * scale).rounded())
+        if radius > 0, let data = context.data {
+            // 直接在位图的缓冲区上原地模糊，不用再拷一份出来
+            let buffer = UnsafeMutableRawBufferPointer(start: data, count: width * height)
+            var pixels = [UInt8](buffer)
+            boxBlur(&pixels, width: width, height: height, radius: radius, passes: 3)
+            pixels.withUnsafeBytes { raw in buffer.copyBytes(from: raw) }
+        }
+        guard let image = context.makeImage() else { return nil }
+        lastImage = image
+        return image
+    }
+
+    /// 盒式模糊，滑动窗口 O(n)。屏幕外当作不透明，所以图的四边不会被磨薄。
+    static func boxBlur(_ pixels: inout [UInt8], width: Int, height: Int, radius: Int, passes: Int) {
+        guard radius > 0, width > 0, height > 0 else { return }
+        var temp = [UInt8](repeating: 0, count: pixels.count)
+        for _ in 0..<passes {
+            horizontal(&pixels, into: &temp, width: width, height: height, radius: radius)
+            vertical(&temp, into: &pixels, width: width, height: height, radius: radius)
+        }
+    }
+
+    private static func horizontal(_ src: inout [UInt8], into dst: inout [UInt8], width: Int, height: Int, radius: Int) {
+        let window = 2 * radius + 1
+        for y in 0..<height {
+            let row = y * width
+            var sum = 0
+            for k in -radius...radius { sum += Int(src[row + min(width - 1, max(0, k))]) }
+            for x in 0..<width {
+                dst[row + x] = UInt8(sum / window)
+                let leaving = x - radius, entering = x + radius + 1
+                sum -= Int(src[row + max(0, leaving)])
+                sum += Int(src[row + min(width - 1, entering)])
+            }
+        }
+    }
+
+    private static func vertical(_ src: inout [UInt8], into dst: inout [UInt8], width: Int, height: Int, radius: Int) {
+        let window = 2 * radius + 1
+        for x in 0..<width {
+            var sum = 0
+            for k in -radius...radius { sum += Int(src[min(height - 1, max(0, k)) * width + x]) }
+            for y in 0..<height {
+                dst[y * width + x] = UInt8(sum / window)
+                let leaving = y - radius, entering = y + radius + 1
+                sum -= Int(src[max(0, leaving) * width + x])
+                sum += Int(src[min(height - 1, entering) * width + x])
+            }
+        }
+    }
+}
+
+// MARK: - 每块屏幕一层
+
 final class ScreenOverlay {
     let screen: NSScreen
     let displayID: CGDirectDisplayID
     let window: NSWindow
-    /// 窗口 id → 这个窗口露出来需要遮盖的几块区域
-    private(set) var items: [CGWindowID: [OverlayItem]] = [:]
+    private let blur = NSVisualEffectView()
+    private let dim = NSView()
+    /// 两层各要一个 mask layer（CALayer 不能共享），但 contents 指向同一张位图
+    private let blurMask = CALayer()
+    private let dimMask = CALayer()
     private let mainHeight: CGFloat
+
+    /// 本屏当前用于画遮罩的洞（屏幕本地坐标）
+    private(set) var holes: [CGRect] = []
+    /// 遮罩累计重画次数。稳定运行时只应在几何真的变化时增长。
+    private(set) var maskRedraws = 0
+    private(set) var shown = false
 
     init(screen: NSScreen) {
         self.screen = screen
@@ -176,131 +213,115 @@ final class ScreenOverlay {
         window.isMovable = false
         window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.floatingWindow)) + 1) // 高于普通窗口，低于 Dock 与菜单栏
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        window.alphaValue = 0
         window.contentView?.wantsLayer = true
+
+        blur.blendingMode = .behindWindow
+        blur.state = .active
+        blur.wantsLayer = true
+        dim.wantsLayer = true
+        dim.layer?.backgroundColor = NSColor.black.cgColor
+        dim.layer?.masksToBounds = true
+        blurMask.contentsGravity = .resize
+        dimMask.contentsGravity = .resize
+        blur.layer?.mask = blurMask
+        dim.layer?.mask = dimMask
+        window.contentView?.addSubview(blur)
+        window.contentView?.addSubview(dim)
+        layoutSubviews()
     }
 
-    /// 把一个 CG 全局矩形换成覆盖层窗口里的本地坐标，并裁到本屏范围内
+    /// 屏幕位置或分辨率变了
+    func layoutSubviews() {
+        window.setFrame(screen.frame, display: false)
+        blur.frame = CGRect(origin: .zero, size: screen.frame.size)
+        dim.frame = blur.frame
+        blurMask.frame = blur.frame
+        dimMask.frame = blur.frame
+    }
+
+    /// 把 CG 全局矩形换成本屏本地坐标（原点在本屏左下），并裁到本屏范围
     func localRect(for cgRect: CGRect) -> CGRect? {
         let screenCG = Geometry.nsToCG(screen.frame, mainHeight: mainHeight)
         let clipped = cgRect.intersection(screenCG)
-        guard !clipped.isNull, clipped.width > 0, clipped.height > 0 else { return nil }
+        guard !clipped.isNull, clipped.width > 0.5, clipped.height > 0.5 else { return nil }
         let ns = Geometry.cgToNS(clipped, mainHeight: mainHeight)
         return CGRect(x: ns.minX - screen.frame.minX, y: ns.minY - screen.frame.minY, width: ns.width, height: ns.height)
     }
 
-    var isEmpty: Bool { items.isEmpty }
-
-    /// `needed`：本屏上需要遮盖的窗口 id → 本地矩形列表
-    func update(needed: [CGWindowID: [CGRect]], settings: SettingsStore) {
-        for (id, group) in items {
-            guard let rects = needed[id] else {
-                // 已经在淡出的不重复启动，否则动画永远走不完
-                if group.first?.fadingOut != true {
-                    for item in group { item.fade(to: 0) { [weak self] in self?.remove(item, id: id) } }
-                }
-                continue
-            }
-            if group.first?.fadingOut == true {
-                for item in group { item.cancelAnimations(); item.fade(to: 1) }
-            }
-            if group.count == rects.count {
-                // 形状没变只是位置变了：原地挪，不重建，避免拖动窗口时闪烁
-                for (item, rect) in zip(group, rects) { item.frame = rect }
-            } else {
-                let wasVisible = group.first.map { $0.blur.alphaValue > 0 } ?? false
-                for item in group { item.cancelAnimations(); item.removeFromSuperview() }
-                items[id] = makeGroup(rects, settings: settings, fadeIn: !wasVisible)
-            }
+    /// `clear`：应保持清晰的矩形（CG 全局坐标）；`visible`：这块屏是否需要覆盖。
+    /// 焦点切换时做淡入淡出；只是洞的位置变了就立刻重画遮罩，不做动画（跟手优先）。
+    func update(clear: [CGRect], visible: Bool, settings: SettingsStore) {
+        let local = clear.sorted { $0.minX < $1.minX }.compactMap { localRect(for: $0) }
+        if !shown {
+            holes = local
+            redrawMask(feather: settings.feather)
+        } else if !ClearRegion.isSame(holes, local) {
+            // 新洞先立刻补上遮罩（宁可多糊一帧，也不要漏出清晰的一块），再更新
+            holes = local
+            redrawMask(feather: settings.feather)
         }
-        for (id, rects) in needed where items[id] == nil {
-            items[id] = makeGroup(rects, settings: settings, fadeIn: true)
-        }
-
-        if items.isEmpty {
-            if window.isVisible { window.orderOut(nil) }
-        } else if !window.isVisible {
-            window.orderFrontRegardless()
-        }
-    }
-
-    private func makeGroup(_ rects: [CGRect], settings: SettingsStore, fadeIn: Bool) -> [OverlayItem] {
-        rects.map { rect in
-            let item = OverlayItem(settings: settings)
-            item.frame = rect
-            item.blur.alphaValue = 0
-            item.dim.alphaValue = 0
-            item.addTo(window.contentView!)
-            if fadeIn { item.fade(to: 1) } else { item.fade(to: 1, completion: nil) }
-            return item
+        if visible != shown {
+            shown = visible
+            if visible { window.orderFrontRegardless() }
+            window.animator().alphaValue = visible ? 1 : 0
         }
     }
 
     func applySettings(_ settings: SettingsStore) {
-        for group in items.values { for item in group { item.applySettings(settings) } }
+        blur.material = settings.material.effect
+        blur.isHidden = settings.lowPower          // 低性能模式：不用毛玻璃，只留暗色遮罩
+        dim.alphaValue = CGFloat(settings.overlayDimAlpha)
+        if shown { redrawMask(feather: settings.feather) }
     }
 
     func hide(settings: SettingsStore) {
-        update(needed: [:], settings: settings)
+        update(clear: [], visible: false, settings: settings)
     }
 
-    private func remove(_ item: OverlayItem, id: CGWindowID) {
-        // 淡出途中又被重新遮盖的区域不能删
-        guard item.fadingOut, var group = items[id], let index = group.firstIndex(where: { $0 === item }) else { return }
-        item.removeFromSuperview()
-        group.remove(at: index)
-        items[id] = group.isEmpty ? nil : group
+    private func redrawMask(feather: CGFloat) {
+        maskRedraws += 1
+        guard let image = MaskRenderer.image(screenSize: screen.frame.size, holes: holes, feather: feather) else { return }
+        blurMask.contents = image
+        dimMask.contents = image
     }
 }
+
+// MARK: - 管理
 
 /// 管理所有屏幕的覆盖层。
 final class OverlayManager {
     private let settings: SettingsStore
     private var screens: [CGDirectDisplayID: ScreenOverlay] = [:]
+    /// 是否被整体关闭（设置里的开关）。关着时不画任何覆盖。
+    private var disabled = false
 
     init(settings: SettingsStore) {
         self.settings = settings
+        disabled = !settings.enabled
         rebuildScreens()
     }
 
-    /// 当前需要遮盖的窗口 id（供调试/测试）
-    var coveredWindowIDs: Set<CGWindowID> {
-        var ids: Set<CGWindowID> = []
-        for s in screens.values { for (id, group) in s.items where group.first?.fadingOut != true { ids.insert(id) } }
-        return ids
-    }
-
+    /// 覆盖层窗口数 = 屏幕数
     var overlayWindowCount: Int { screens.count }
-    var visibleOverlayWindowCount: Int { screens.values.filter { $0.window.isVisible }.count }
+    var visibleOverlayWindowCount: Int { screens.values.filter(\.shown).count }
+    var coveredWindowIDs: Set<CGWindowID> { [] }
 
     /// 所有覆盖层窗口都应忽略鼠标事件（点击、拖拽、滚动穿透）
     var allIgnoreMouse: Bool { screens.values.allSatisfy { $0.window.ignoresMouseEvents } }
 
-    /// 调试：所有覆盖区域的状态（含正在淡出的）
-    func debugItems() -> [String] {
-        screens.values.flatMap { overlay in
-            overlay.items.sorted { $0.key < $1.key }.map { id, group in
-                "\(id):pieces=\(group.count) out=\(group.first?.fadingOut == true) alpha=\(group.first.map { String(format: "%.2f", $0.blur.alphaValue) } ?? "-")"
-            }
-        }
+    /// 调试统计：正在显示的层数、遮罩重画次数
+    var debugCounts: (items: Int, pooled: Int, created: Int) {
+        (screens.values.reduce(0) { $0 + $1.maskRedraws }, 0, 0)
     }
 
     /// `windows`：本帧的可处理窗口（z 序，前 → 后）；`focus`：保持清晰的窗口 id；
     /// `pausedScreens`：完全暂停覆盖的屏幕（例如上面有全屏 App）。
     func update(windows: [WindowInfo], focus: CGWindowID?, pausedScreens: Set<CGDirectDisplayID>) {
         syncScreensIfNeeded()
-        let regions = OverlayLayout.regions(windows: windows, focus: focus)
-
+        let clear = disabled ? [] : ClearRegion.rects(windows: windows, focus: focus)
         for (id, overlay) in screens {
-            if pausedScreens.contains(id) {
-                overlay.hide(settings: settings)
-                continue
-            }
-            var needed: [CGWindowID: [CGRect]] = [:]
-            for (windowID, rects) in regions {
-                let local = rects.compactMap { overlay.localRect(for: $0) }
-                if !local.isEmpty { needed[windowID] = local }
-            }
-            overlay.update(needed: needed, settings: settings)
+            overlay.update(clear: clear, visible: !disabled && !pausedScreens.contains(id), settings: settings)
         }
     }
 
@@ -309,6 +330,7 @@ final class OverlayManager {
     }
 
     func settingsChanged() {
+        disabled = !settings.enabled
         for overlay in screens.values { overlay.applySettings(settings) }
     }
 

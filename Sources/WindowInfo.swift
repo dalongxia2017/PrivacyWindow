@@ -11,6 +11,9 @@ struct WindowInfo: Equatable {
     var pinned = false
     /// 永远清晰的窗口（本程序的设置窗口）：不当焦点，也不盖，叠在谁上面谁那一块就露出
     var alwaysClear = false
+    /// 不处理、但永远清晰的窗口：白名单里的 App、白名单反转时列表外的 App、太小的窗口。
+    /// 它们不当焦点；露出来的部分不盖毛玻璃，被别的窗口盖住的部分不算。
+    var ignored = false
 }
 
 /// NS（左下角原点，Y 向上）与 CG（左上角原点，Y 向下）的全局坐标互换。
@@ -55,8 +58,9 @@ enum WindowSnapshot {
     }
 
     /// `bundleIDForPID` 的返回值是 (显示名, bundle id)。
-    /// 白名单里的 App 直接不处理（永远清晰）；黑名单里的 App 保留并标记 `pinned`（永远模糊）。
-    /// `only` 非 nil 时反过来（白名单反转）：只有列表里的 App 才处理，其余全部丢掉；列表为空就什么都不处理。
+    /// 白名单里的 App 不处理（永远清晰，标记 `ignored`）；黑名单里的 App 保留并标记 `pinned`（永远模糊）。
+    /// `only` 非 nil 时反过来（白名单反转）：只有列表里的 App 才处理，其余标记 `ignored`；列表为空就什么都不处理。
+    /// 太小的窗口同样标记 `ignored`：它们留在 z 序里只是为了告诉覆盖层“这里别盖”。
     /// `alwaysClearIDs` 里的窗口即使是本进程的也保留（按 z 序原位），标记 `alwaysClear`。
     static func parse(_ list: [[String: Any]], ownPID: pid_t, whitelist: Set<String>, blacklist: Set<String>, only: Set<String>? = nil,
                       alwaysClearIDs: Set<CGWindowID> = [], bundleIDForPID: (pid_t) -> (name: String, bundleID: String?)) -> [WindowInfo] {
@@ -71,11 +75,18 @@ enum WindowSnapshot {
                   let x = b["X"]?.doubleValue, let y = b["Y"]?.doubleValue,
                   let width = b["Width"]?.doubleValue, let height = b["Height"]?.doubleValue
             else { continue }
-            if width < minSize || height < minSize { continue }
             if (w[kCGWindowAlpha as String] as? Double ?? 1) < 0.05 { continue }
+            let rect = CGRect(x: x, y: y, width: width, height: height)
 
             let app = bundleIDForPID(pid)
-            if let bid = app.bundleID, whitelist.contains(bid) { continue }
+            if width < minSize || height < minSize {
+                out.append(WindowInfo(id: id, bounds: rect, pid: pid, ownerName: app.name, bundleID: app.bundleID, ignored: true))
+                continue
+            }
+            if let bid = app.bundleID, whitelist.contains(bid) {
+                out.append(WindowInfo(id: id, bounds: rect, pid: pid, ownerName: app.name, bundleID: app.bundleID, ignored: true))
+                continue
+            }
             // 反转模式：没有 bundle id 的进程（命令行程序等）认不出来，也不处理
             if alwaysClearIDs.contains(id) {
                 out.append(WindowInfo(id: id, bounds: CGRect(x: x, y: y, width: width, height: height),
@@ -84,7 +95,10 @@ enum WindowSnapshot {
             }
             if let only {
                 // 没有 bundle id 的进程（命令行程序等）认不出来，也不处理
-                guard let bid = app.bundleID, only.contains(bid) else { continue }
+                guard let bid = app.bundleID, only.contains(bid) else {
+                    out.append(WindowInfo(id: id, bounds: rect, pid: pid, ownerName: app.name, bundleID: app.bundleID, ignored: true))
+                    continue
+                }
             }
             out.append(WindowInfo(id: id, bounds: CGRect(x: x, y: y, width: width, height: height),
                                   pid: pid, ownerName: app.name, bundleID: app.bundleID,
@@ -106,6 +120,6 @@ enum WindowSnapshot {
 /// 黑名单窗口不算候选：鼠标停在它上面时，保持上一个焦点窗口清晰（或按桌面行为全部模糊）。
 enum HitTest {
     static func candidate(windows: [WindowInfo], at point: CGPoint) -> WindowInfo? {
-        windows.first { !$0.pinned && !$0.alwaysClear && $0.bounds.contains(point) }
+        windows.first { !$0.pinned && !$0.alwaysClear && !$0.ignored && $0.bounds.contains(point) }
     }
 }
