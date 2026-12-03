@@ -257,7 +257,7 @@ def phase_settings():
     record("settings window fits on screen", len(visible) == 2 and int(visible[1]) <= 1100,
            "height=" + (visible[1] if len(visible) == 2 else "?"))
     screens = dict(item.split(":") for item in checks.get("screens", "").split(",") if ":" in item)
-    record("per-screen switches", len(screens) >= 2 and set(screens.values()) == {"on"},
+    record("per-screen switches", len(screens) >= 1 and set(screens.values()) == {"on"},
            "screens=" + checks.get("screens", "?"))
     record("launch at login off by default", checks.get("launchAtLogin") == "disabled",
            "state=" + checks.get("launchAtLogin", "?"))

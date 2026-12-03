@@ -126,7 +126,7 @@ macOS 菜单栏工具：鼠标悬停的窗口保持清晰，同屏其它普通�
 
 ```bash
 ./build.sh build     # → build/PrivacyWindow.app；日志 build/build.log
-./build.sh test      # 构建 + --selftest（124 项，纯逻辑，不弹窗）
+./build.sh test      # 构建 + --selftest（131 项，纯逻辑，不弹窗）
 ./build.sh dmg       # ad-hoc 签名 + build/PrivacyWindow.dmg
 python3 spike/smoke.py --all   # 端到端，见下
 ```
@@ -217,7 +217,8 @@ candidate == nil 且 desktopBehavior == .keepLast → 沿用 resolver.current（
 FocusResolver.update(candidate:existing:now:) → resolver.current
 PausePolicy.pausedScreens(...) → Set<CGDirectDisplayID>
     （全屏窗口所在屏 ∪ 用户关掉的显示器；台前调度开着 → 全部屏）
-ClearRegion.rects(windows:focus:) → 每屏的“洞”   （焦点窗口和 ignored 窗口只取露出来的部分，alwaysClear 整块）
+ClearRegion.rects(windows:focus:) + desktopRects(screens:windows:) → 每屏的“洞”
+    （焦点窗口和 ignored 窗口只取露出来的部分，alwaysClear 整块；桌面 = 屏幕可见区域减去所有窗口）
 OverlayManager.update(windows:focus:pausedScreens:) → 每屏 ScreenOverlay.update(clear:visible:settings:)
     （洞的几何变了才重画遮罩：MaskRenderer.image →CALayer.mask；整层显示 / 隐藏才做 alpha 动画）
 ```
@@ -234,7 +235,7 @@ OverlayManager.update(windows:focus:pausedScreens:) → 每屏 ScreenOverlay.upd
 - **`IdleTracker`**（`IdleWatch.swift`）：`timeout <= 0` 永不静止；第一帧只记基线；鼠标位置变了（和上一帧逐点比较）或 `keyboardIdle < keyActiveWindow`(0.5 s) 就刷新 `lastActivityAt`；`now - lastActivityAt >= timeout` 即静止。静止期间 `AppController` 直接 `resolver.reset()`，所以是立即全模糊而不是淡出。默认关闭（`pw.idleTimeout = 0`）。预设 `[0, 10, 20, 30, 60, 120, 300]`，下拉框最后一项是「自定义…」，选中后同一行露出一个数字输入框（`idleField`，宽 86）。不在预设里的正值 = 手动输入的（`IdleTimeout.isCustom`）；`IdleTimeout.normalized` 取整并夹到 1 秒 – 24 小时（`customMax`），**不再**向预设靠拢；`IdleTimeout.parse` 只认正整数。从预设切到「自定义…」时先把输入框里现有的数（初始 `customDefault = 45`）写进设置，用户改了再覆盖；输入不合法时不改设置，`syncIdleControls()` 会把文字改回去。输入框和下拉框在同一行，所以窗口高度不变（仍 480×823）。只看鼠标是不够的：打字时鼠标不动，正在编辑的窗口不能被糊掉，所以键盘也算活动；读的是 `CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)`，零权限。滚动轮不移动光标也不算按键，所以只滚滚动轮仍会被判静止——已知，写进了 README 常见问题。
 - **`FocusResolver`** 是 struct，`debounce <= 0` 时立即切换；候选窗口消失（`existing` 不含）时立即清空，不防抖。
 - **每屏一整层，不切块。** `ScreenOverlay` 是一个全屏窗口（level = `CGWindowLevelForKey(.floatingWindow) + 1`，`collectionBehavior` 含 `.canJoinAllSpaces .fullScreenAuxiliary .stationary .ignoresCycle`），里面一个铺满的 `NSVisualEffectView`（`.behindWindow` + `.active`）和一个黑色暗化 view，各自的 `layer.mask` 指向同一张遮罩位图：不透明 = 模糊，透明 = 清晰。窗口一创建就 `orderFront`，之后只改遮罩和整层的 alpha（`animator()`）。
-- **`ClearRegion.rects(windows:focus:)`** 是唯一决定“哪里清晰”的地方。洞有三类：`alwaysClear` 窗口整块；`ignored` 窗口（白名单、白名单反转时列表外的 App、宽或高 < `minSize` 的窗口）和焦点窗口只取 `RegionMath.subtract(自己的矩形, z 序在它上面的所有窗口矩形)`，也就是**露出来的部分**。不要改成整块矩形：焦点是几乎铺满屏幕的窗口时，压在它上面的小窗会跟着清晰（smoke 的 focus × 5 全挂，实测过）。
+- **`ClearRegion.rects(windows:focus:)` + `desktopRects(screens:windows:)`** 是唯一决定“哪里清晰”的地方。窗口洞有三类：`alwaysClear` 窗口整块；`ignored` 窗口（白名单、白名单反转时列表外的 App、宽或高 < `minSize` 的窗口）和焦点窗口只取 `RegionMath.subtract(自己的矩形, z 序在它上面的所有窗口矩形)`，也就是**露出来的部分**。不要改成整块矩形：焦点是几乎铺满屏幕的窗口时，压在它上面的小窗会跟着清晰（smoke 的 focus × 5 全挂，实测过）。桌面洞是第四类、也是无条件的一类：每块屏幕的可见区域减去所有窗口的 bounds（`desktopRects`），所以桌面文件永远可见，窗口压住桌面的那块仍然照常模糊；没有开关。
 - **`RegionMath.subtract(rect, holes)`** 按洞的左右边竖切、再按上下边分段，返回互不重叠的矩形；`ClearRegion.covered(rects, by:)` 算一个矩形落在这些洞里的面积（竖条 + y 区间并集），测试里用它断言面积而不是块数。
 - **`MaskRenderer.image(screenSize:holes:feather:)`**：`CGContext` alphaOnly 灰度位图，`scale = 0.25`，**位图坐标 = 屏幕本地 NS 坐标（原点左下）× scale，不需要翻转**（探针验证过：洞画在 NS y=300 → 目标窗口左半清晰；画在 y=700 → 仍模糊）。羽化是在 `context.data` 上原地做的 3 遍盒式模糊（滑动窗口，屏幕外当不透明，所以四边不会被磨薄）。成本：无羽化 0.16 ms/次，带羽化 2.3 ms/次，与半径无关；只在洞的几何变化超过 0.5 pt 时重画（`ClearRegion.isSame`）。
 - **不要用 `NSVisualEffectView.maskImage` 画洞**：它按设备像素 1:1 解释图片，1800×1169 px 的图在 2x 屏上只盖住左下 1/4，小洞看起来“不生效”。要用 2x 位图才对得上。`layer.mask` 没有这个问题。
@@ -296,7 +297,7 @@ OverlayManager.update(windows:focus:pausedScreens:) → 每屏 ScreenOverlay.upd
 1. **模糊强度真正可调**：先做“材质 + 暗化”预设（公开 API）；`CAFilter` 连续半径只能做成默认关闭的实验开关，失效要能退回公开 API。
 2. **降低滞后**：~~`CVDisplayLink` 对齐刷新代替 `Timer`~~（第八轮已做：`NSScreen.displayLink`，见 `FrameClock`）。剩下：一帧外推（方案 B 的 M3，要单独 A/B）；拖放 / 调整窗口大小期间可临时降刷新率；实测 4K / 多显示器每帧耗时。
 3. **空闲降频**：鼠标和窗口都不动时降到 ~10 Hz，一有变化立刻恢复。
-4. **桌面图标模糊**：鼠标在桌面空白处时的可选项（在桌面区域再放一块覆盖层）。
+4. **桌面图标模糊**：桌面本身现在永远不盖（文件始终可见）；如果以后要做“桌面图标也模糊”的可选项（默认关闭），需要在桌面区域再放一块覆盖层。
 5. **屏幕共享 / 录屏时自动全模糊**：隐私场景的核心价值。先确认检测共享状态要不要权限（`CGDisplayStream` / `SCStream` 运行状态 vs 私有 CGS API），要的话做成可选、默认不申请。
 6. **应用图标**：现在只有菜单栏的 SF Symbol。
 7. **Developer ID 签名 + 公证**：别人下载就能打开，开机自启不被系统拦。发布 workflow 已经就位（见「发布（GitHub Release）」），有证书后在 `build.sh sign()` / workflow 里换成 Developer ID 并加 `notarytool` 步骤即可。
@@ -308,7 +309,9 @@ OverlayManager.update(windows:focus:pausedScreens:) → 每屏 ScreenOverlay.upd
 
 做过但不做的：真实点击穿透的自动化测试（没有辅助功能权限注入不了点击；覆盖层一有鼠标经过就让位，实际没有影响）。
 
-变更记录：第一轮 调研 + 架构选型 → 第二轮 最小程序（焦点毛玻璃、设置、菜单栏、开关）→ 第三轮 快捷键、低性能模式、按屏开关、开机自启、黑白名单、台前调度暂停；调研和计划并入 README 与本文 → 第四轮 白名单反转（只给列表里的 App 盖毛玻璃）→ 第五轮 回滚 → 第六轮 设置窗口永远清晰（`alwaysClear`，只对这一个窗口）→ 第七轮 静止后重新模糊（`IdleTracker`，默认关闭；时长下拉 + 手动输入）→ 第八轮 每屏一整层 + 遮罩（`FrameClock`、`ClearRegion`、`MaskRenderer`；起因是切换桌面后毛玻璃盖不全，方案见 `docs/`）。
+变更记录：第一轮 调研 + 架构选型 → 第二轮 最小程序（焦点毛玻璃、设置、菜单栏、开关）→ 第三轮 快捷键、低性能模式、按屏开关、开机自启、黑白名单、台前调度暂停；调研和计划并入 README 与本文 → 第四轮 白名单反转（只给列表里的 App 盖毛玻璃）→ 第五轮 回滚 → 第六轮 设置窗口永远清晰（`alwaysClear`，只对这一个窗口）→ 第七轮 静止后重新模糊（`IdleTracker`，默认关闭；时长下拉 + 手动输入）→ 第八轮 每屏一整层 + 遮罩（`FrameClock`、`ClearRegion`、`MaskRenderer`；起因是切换桌面后毛玻璃盖不全，方案见 `docs/`）→ 第九轮 桌面本身永不覆盖（`ClearRegion.desktopRects`，覆盖层只在窗口上生效）。
+
+**第九轮：桌面本身永远不盖。** 覆盖层铺满全屏时，窗口之间露出的桌面（以及桌面空白处）会被糊住，桌面文件看不清，用户也没有办法取消。现在 `OverlayManager.update` 把每块屏可见区域减去所有窗口 bounds，剩下的当洞；`ClearRegion.desktopRects` 负责这件事。**没有开关**：桌面是用户的文件区，默认就该看得见。鼠标在桌面上时仍按「鼠标在桌面」设置决定焦点。`--selftest` 用面积断言锁住（131 项），包括跨屏窗口和全屏窗口。
 
 **第八轮：每屏一整层，不再按窗口切块。** 起因：切换桌面后桌面上有一堆窗口时毛玻璃盖不全（截图确认），拖窗口时闪。原因是块按 z 序算出来贴在窗口上——窗口在滑、块不滑；窗口一露一挡块数就变、整组重建。现在每屏只有一个铺满的 `NSVisualEffectView`，`layer.mask` 是一张 1/4 分辨率的遮罩位图（不透明 = 模糊），每帧只改洞。代价：清晰区域边缘有羽化；焦点窗口和非焦点窗口之间不再有“各自一块”的边界。`ignored` 标记就是这一轮加的：单层遮罩下“不处理”必须变成“挖洞”，否则白名单反转（第四轮的功能）会失效。
 

@@ -63,6 +63,14 @@ enum ClearRegion {
         return clear
     }
 
+    /// 桌面本身永远不盖：每块屏幕的可见区域减去所有窗口，剩下的部分当洞。
+    /// 壁纸和桌面文件在窗口之间露出来的地方因此始终清晰；被窗口压住的部分仍照常处理。
+    /// 传进来的是屏幕可见区域的 CG 全局坐标（与窗口 bounds 同一套坐标）。
+    static func desktopRects(screens: [CGRect], windows: [WindowInfo]) -> [CGRect] {
+        let occupied = windows.map(\.bounds)
+        return screens.flatMap { RegionMath.subtract($0, occupied) }
+    }
+
     /// `rect` 落在这些清晰矩形里的面积。矩形之间可能重叠，所以按 x 切成不重叠的竖条再累加。
     static func covered(_ rects: [CGRect], by rect: CGRect) -> CGFloat {
         let clipped = rects.map { $0.intersection(rect) }.filter { !$0.isNull }
@@ -240,6 +248,9 @@ final class ScreenOverlay {
         dimMask.frame = blur.frame
     }
 
+    /// 本屏可见区域（CG 全局坐标），用来算“桌面”在哪
+    var visibleFrameCG: CGRect { Geometry.nsToCG(screen.visibleFrame, mainHeight: mainHeight) }
+
     /// 把 CG 全局矩形换成本屏本地坐标（原点在本屏左下），并裁到本屏范围
     func localRect(for cgRect: CGRect) -> CGRect? {
         let screenCG = Geometry.nsToCG(screen.frame, mainHeight: mainHeight)
@@ -319,7 +330,16 @@ final class OverlayManager {
     /// `pausedScreens`：完全暂停覆盖的屏幕（例如上面有全屏 App）。
     func update(windows: [WindowInfo], focus: CGWindowID?, pausedScreens: Set<CGDirectDisplayID>) {
         syncScreensIfNeeded()
-        let clear = disabled ? [] : ClearRegion.rects(windows: windows, focus: focus)
+        let clear: [CGRect]
+        if disabled {
+            clear = []
+        } else {
+            // 桌面永远不盖：屏幕可见区域里没有窗口的部分一律当洞。
+            // 按 displayID 排序，保证每帧的洞顺序稳定，不会因为字典顺序变化反复重画遮罩。
+            let ordered = screens.values.sorted { $0.displayID < $1.displayID }
+            let desktop = ClearRegion.desktopRects(screens: ordered.map(\.visibleFrameCG), windows: windows)
+            clear = ClearRegion.rects(windows: windows, focus: focus) + desktop
+        }
         for (id, overlay) in screens {
             overlay.update(clear: clear, visible: !disabled && !pausedScreens.contains(id), settings: settings)
         }

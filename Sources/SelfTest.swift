@@ -7,6 +7,7 @@ enum SelfTest {
         geometryRoundTrip()
         windowParsing()
         hitTest()
+        desktopClear()
         focusImmediate()
         focusDebounce()
         focusFlapping()
@@ -195,6 +196,34 @@ enum SelfTest {
         pinnedB.pinned = true
         expect("pinned window is not a candidate", HitTest.candidate(windows: [pinnedB, a], at: CGPoint(x: 400, y: 400))?.id == 1)
         expect("only pinned under mouse → nil", HitTest.candidate(windows: [pinnedB], at: CGPoint(x: 400, y: 400)) == nil)
+    }
+
+    private static func desktopClear() {
+        let main = CGRect(x: 0, y: 39, width: 1800, height: 1130)
+        let side = CGRect(x: 1800, y: 0, width: 1920, height: 1080)
+        func window(_ rect: CGRect, ignored: Bool = false) -> WindowInfo {
+            WindowInfo(id: 1, bounds: rect, pid: 10, ownerName: "w", bundleID: nil, ignored: ignored)
+        }
+        let w = window(CGRect(x: 400, y: 400, width: 320, height: 260))
+        let rects = ClearRegion.desktopRects(screens: [main, side], windows: [w])
+        let mainArea = main.width * main.height
+        expect("desktop gaps are clear",
+               ClearRegion.covered(rects, by: main) == mainArea - w.bounds.width * w.bounds.height)
+        expect("second display is all desktop",
+               ClearRegion.covered(rects, by: side) == side.width * side.height)
+        expect("window area itself is not a desktop hole",
+               ClearRegion.covered(rects, by: w.bounds) == 0)
+        // 白名单 / 太小的窗口虽然不处理，仍然占着桌面的一块，不能把桌面洞放大
+        expect("an ignored window still occupies its area",
+               ClearRegion.covered(ClearRegion.desktopRects(screens: [main], windows: [window(w.bounds, ignored: true)]),
+                                   by: w.bounds) == 0)
+        expect("a fullscreen window leaves no desktop",
+               ClearRegion.desktopRects(screens: [main], windows: [window(main)]).isEmpty)
+        let edge = window(CGRect(x: 1700, y: 1000, width: 400, height: 400))
+        expect("only the on-screen part of a window is subtracted",
+               ClearRegion.covered(ClearRegion.desktopRects(screens: [main], windows: [edge]), by: main) == mainArea - 100 * 169)
+        expect("no windows → the whole visible area is desktop",
+               ClearRegion.covered(ClearRegion.desktopRects(screens: [main], windows: []), by: main) == mainArea)
     }
 
     private static func pausePolicy() {
