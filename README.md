@@ -87,6 +87,8 @@ macOS 菜单栏小工具。纯 Swift + AppKit 公开 API，单个 `swiftc` 命�
 
 ## 安装
 
+不想自己编译的话，从 [GitHub Releases](https://github.com/dalongxia2017/PrivacyWindow/releases) 下载最新的 `PrivacyWindow-<版本>.dmg`，打开后把「隐私窗口」拖进「应用程序」。它是 ad-hoc 签名、未公证的，首次打开需要手动放行，见下面「拷到别的 Mac」。
+
 在本机构建出来的 `build/PrivacyWindow.app` 可以直接双击打开，不用装到别处。想当作常驻工具用：
 
 1. 把 `build/PrivacyWindow.app` 拖到「应用程序」文件夹（或个人的 `~/Applications`）。给别人装的话用 `./build.sh dmg` 打出的 `build/PrivacyWindow.dmg`：打开后把 App 拖进旁边的「应用程序」文件夹即可。
@@ -331,7 +333,7 @@ PrivacyWindow --selftest   # 跑自检后退出
 
 ### 7. 签名与公证
 
-Developer ID 签名 + 公证。做完之后别人下载就能直接打开，开机自启也不会被系统拦。
+Developer ID 签名 + 公证。做完之后别人下载就能直接打开，开机自启也不会被系统拦。现在推 tag 已经会自动发 Release，但包里仍是 ad-hoc 签名，别人第一次打开要手动放行；有证书之后在 `.github/workflows/release.yml` 里把 `codesign` 换成 Developer ID，并加一步 `notarytool` 即可。
 
 ### 8. 兼容性验证
 
@@ -368,6 +370,7 @@ Sparkle。等有了签名再做，否则更新包校验没有意义。
 - 第六轮：本程序的设置窗口永远清晰。只对这一个窗口开口（按窗口 id 认，留在 z 序里只挖洞、不盖、不当焦点），不是恢复第五轮的通用挖洞。
 - 第七轮：静止后重新模糊（可选，默认关闭）。鼠标和键盘都静止满设定时长后，清晰的窗口重新盖住，动一下就恢复。判定里带上键盘，是为了打字时正在编辑的窗口不被糊掉。时长后来改成下拉 + 手动输入。
 - 第八轮：覆盖层改成“每屏一整层 + 遮罩”，不再按窗口切块。起因是切换桌面后毛玻璃盖不全、拖窗口时闪。同时把轮询时钟换成 `NSScreen.displayLink`（第六轮回滚掉的 `CADisplayLink` 这次是单独引入的，没有搭配“系统动画期间隐藏覆盖层”）。清晰区域现在包含不处理的窗口（白名单等）露出来的部分——第五轮的挖洞被回滚是因为第 0 层小窗和系统动画那两处，不是挖洞本身；这次只对 z 序在上的窗口减法，并且不再有“块”可以错位。见 `docs/` 下的三份方案。
+- 第九轮：GitHub Release 自动化。推 `v*.*.*` tag 后在 macOS runner 上编译、跑自检、打 dmg + zip、校验签名，按 `CHANGELOG.md` 生成「更新内容」并附带 SHA-256，最后用 `gh release create` 发布（重跑会覆盖附件和说明）。`build.sh` 支持从 tag 注入版本号，并新增 CI 用的 `hdiutil` 打 dmg 路径。
 
 ## 项目结构
 
@@ -389,6 +392,10 @@ Sparkle。等有了签名再做，否则更新包校验没有意义。
 │   └── SelfTest.swift              --selftest：纯逻辑自检
 ├── Info.plist
 ├── build.sh
+├── CHANGELOG.md                    每个版本的更新内容（Release 正文的来源）
+├── scripts/
+│   └── release_notes.py            生成 Release 正文：CHANGELOG 小节 / git log + 安装说明 + SHA-256
+├── .github/workflows/release.yml   推 v*.*.* tag 自动打包并发布 GitHub Release
 ├── AGENTS.md                       给 AI 代理 / 新接手者的工程说明
 └── spike/                          探针与端到端测试（不参与构建）
     ├── smoke.py                    端到端冒烟测试（靶窗口 + 截图量方差）

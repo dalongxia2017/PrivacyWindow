@@ -159,6 +159,33 @@ python3 spike/smoke.py --all   # 端到端，见下
 - `NSScreen.main` 是**鼠标所在屏**，不是主屏；设置窗口 `center()` 因此可能落到副屏。测试里按宽度判定，不要按位置判定。
 - `screencapture -R` 用左上角原点的 CG 坐标。
 
+### 发布（GitHub Release）
+
+`.github/workflows/release.yml` 负责打包发布，**推 tag 即发布**：
+
+1. 改 `Info.plist` 的 `CFBundleShortVersionString`。workflow 会校验它和 tag 一致，不一致直接失败——不要靠 workflow 改版本号。
+2. 在 `CHANGELOG.md` 加一节 `## <版本> — <日期>`，Release 正文原样取这一节。忘了写不会失败，会退回 `git log <上一个 tag>..<tag>` 并在日志里打 warning，但提交标题不适合给用户看。
+3. 提交、推送 `main`，然后：
+
+   ```bash
+   git tag -a v0.1.0 -m "隐私窗口 0.1.0"
+   git push origin v0.1.0
+   ```
+
+4. Actions 跑完后在 `https://github.com/dalongxia2017/PrivacyWindow/releases/tag/v0.1.0` 生成 Release。附件是 `PrivacyWindow-<版本>.dmg`、`.zip`、`SHA256SUMS.txt`；正文自动补安装说明、系统要求、SHA-256，有上一个 tag 时再补 compare 链接。
+
+workflow 在 `macos-15`（arm64；macOS 14 runner 已于 2026-11-02 退役）上执行：`./build.sh test` → `./build.sh dmg` + `./build.sh dist`（版本号由 `PW_VERSION`/`PW_BUILD` 从 tag 和 run number 注入，只改构建产物里的 Info.plist）→ `codesign --verify` → `scripts/release_notes.py` 生成正文 → `gh release create`。重跑失败任务走 Actions → Release → Run workflow 并填 tag；已存在 Release 时是覆盖附件并更新说明，不会报错。不需要额外 secret，用 `GITHUB_TOKEN`（`permissions: contents: write`）；如果创建 Release 报 403，去仓库 Settings → Actions → General → Workflow permissions 确认允许 read and write。
+
+本地验证打包和正文：
+
+```bash
+PW_VERSION=0.1.0 PW_BUILD=1 ./build.sh dmg
+python3 scripts/release_notes.py --version 0.1.0 --tag v0.1.0 \
+  --asset build/PrivacyWindow.dmg --output build/release-notes.md
+```
+
+`PW_DMG_METHOD=hdiutil` 是 runner 上的标准打包路径；本机沙盒里 `hdiutil create` 会失败，所以默认仍是 `diskutil image`（原因见上面的 dmg 说明）。发布包是 ad-hoc 签名、未公证的，Release 正文里必须保留手动放行的说明，等 Developer ID 做完再改。
+
 ## 代码结构
 
 ```
@@ -272,7 +299,7 @@ OverlayManager.update(windows:focus:pausedScreens:) → 每屏 ScreenOverlay.upd
 4. **桌面图标模糊**：鼠标在桌面空白处时的可选项（在桌面区域再放一块覆盖层）。
 5. **屏幕共享 / 录屏时自动全模糊**：隐私场景的核心价值。先确认检测共享状态要不要权限（`CGDisplayStream` / `SCStream` 运行状态 vs 私有 CGS API），要的话做成可选、默认不申请。
 6. **应用图标**：现在只有菜单栏的 SF Symbol。
-7. **Developer ID 签名 + 公证**：别人下载就能打开，开机自启不被系统拦。
+7. **Developer ID 签名 + 公证**：别人下载就能打开，开机自启不被系统拦。发布 workflow 已经就位（见「发布（GitHub Release）」），有证书后在 `build.sh sign()` / workflow 里换成 Developer ID 并加 `notarytool` 步骤即可。
 8. **兼容性验证**：Intel + macOS 14/15/16/26；重点看 macOS 14 的 `SMAppService` 和 `NSVisualEffectView`。
 9. **自动更新**：Sparkle，等有了签名再做。
 10. **快捷键注册失败时在设置里提示**：`HotKeyController.errorDescription` 已经能给出中文说明，但设置窗口没有显示它；在快捷键那一行下面加一行红字。

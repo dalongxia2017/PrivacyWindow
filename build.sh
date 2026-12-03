@@ -7,6 +7,12 @@
 #   ./build.sh dist       构建 + ad-hoc 签名 + 打包 zip
 #   ./build.sh dmg        构建 + ad-hoc 签名 + 打包 dmg（带「应用程序」快捷方式）
 #   ./build.sh clean
+#
+# 环境变量（发布 workflow 用）：
+#   PW_VERSION=x.y.z      覆盖 App 的 CFBundleShortVersionString（默认取 Info.plist）
+#   PW_BUILD=n            覆盖 CFBundleVersion（默认取 Info.plist）
+#   PW_DMG_METHOD=hdiutil|diskutil
+#                         dmg 打包方式。本机沙盒只能用 diskutil（默认）；GitHub runner 用 hdiutil。
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -26,6 +32,20 @@ build() {
 	if [ -f Resources/AppIcon.icns ]; then
 		cp Resources/AppIcon.icns "$CONTENTS/Resources/AppIcon.icns"
 	fi
+	# 只改构建产物里的 Info.plist，源文件保持不动。发布 workflow 用 tag 注入版本号。
+	local version build_number
+	version="${PW_VERSION:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)}"
+	build_number="${PW_BUILD:-$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Info.plist)}"
+	if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+){1,2}([-+][0-9A-Za-z.-]+)?$ ]]; then
+		echo "PW_VERSION 格式不对：${version}（要形如 0.1.0）" >&2
+		return 1
+	fi
+	if [[ ! "$build_number" =~ ^[0-9]+$ ]]; then
+		echo "PW_BUILD 必须是整数：$build_number" >&2
+		return 1
+	fi
+	/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$CONTENTS/Info.plist"
+	/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_number" "$CONTENTS/Info.plist"
 	local arch
 	arch="$(uname -m)"
 	local sources
@@ -45,6 +65,7 @@ build() {
 	if grep -q "warning:" build/build.log; then
 		grep -E "warning:" build/build.log | head -20 || true
 	fi
+	echo "已生成 ${APP}（版本 ${version}，build ${build_number}）"
 }
 
 test() {
@@ -63,11 +84,27 @@ dist() {
 	echo "已生成 build/PrivacyWindow.zip"
 }
 
-dmg() {
-	build
-	sign
-	# 这台机器的沙盒里 `hdiutil create` 一律报“目錄不是空的”，也不能写 /Volumes，`diskutil image` 可以用。
-	# 所以走：空白可读写镜像 → 挂到项目目录内 → 拷入 App 和「应用程序」快捷方式 → 卸载 → 转成压缩只读镜像。
+dmg_hdiutil() {
+	# 标准做法，GitHub 托管 runner 上用这条。这台机器的沙盒里 hdiutil create 会失败，见 AGENTS.md。
+	local stage="build/dmg-stage"
+	rm -rf "$stage"
+	mkdir -p "$stage"
+	ditto "$APP" "$stage/PrivacyWindow.app"
+	ln -s /Applications "$stage/Applications"
+	if ! hdiutil create -quiet -volname "$VOL" -srcfolder "$stage" -ov -format UDZO "$DMG"; then
+		# 本机沙盒里 hdiutil create 一律失败（见 AGENTS.md）。CI runner 上不会走到这里，
+		# 但留一条退路：能跑 diskutil image 就换成磁盘工具那条路径。
+		rm -rf "$stage"
+		echo "hdiutil create 失败，改用 diskutil image 打包 dmg" >&2
+		dmg_diskutil
+		return
+	fi
+	rm -rf "$stage"
+}
+
+dmg_diskutil() {
+	# 本机沙盒专用：hdiutil create 一律报“目錄不是空的”，也不能写 /Volumes，diskutil image 可以用。
+	# 空白可读写镜像 → 挂到项目目录内 → 拷入 App 和「应用程序」快捷方式 → 卸载 → 转成压缩只读镜像。
 	local rw mnt
 	rw="build/PrivacyWindow-rw.dmg"
 	mnt="$PWD/build/dmg-mount"
@@ -84,6 +121,20 @@ dmg() {
 	rmdir "$mnt"
 	diskutil image create from "$rw" "$DMG" --format UDZO >/dev/null
 	rm -f "$rw"
+}
+
+dmg() {
+	build
+	sign
+	local method="${PW_DMG_METHOD:-diskutil}"
+	case "$method" in
+	hdiutil) dmg_hdiutil ;;
+	diskutil) dmg_diskutil ;;
+	*)
+		echo "PW_DMG_METHOD 只能是 hdiutil 或 diskutil：$method" >&2
+		return 2
+		;;
+	esac
 	# hdiutil verify 会把镜像挂在 /Volumes/<卷名> 下不弹出，验完要自己卸掉，否则留一个盘在桌面上
 	trap 'hdiutil detach "/Volumes/$VOL" >/dev/null 2>&1 || true' RETURN
 	hdiutil verify -quiet "$DMG"
@@ -94,7 +145,6 @@ dmg() {
 case "${1:-build}" in
 build)
 	build
-	echo "已生成 $APP"
 	;;
 test)
 	build && test

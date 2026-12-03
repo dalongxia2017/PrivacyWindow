@@ -1,0 +1,142 @@
+name: Release
+
+# 推 v0.1.0 这样的 tag 就自动：编译 + 自检 → 打 dmg / zip → 生成更新内容 → 建 GitHub Release。
+# 发布流程见 AGENTS.md「发布（GitHub Release）」。
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 tag（例如 v0.1.0）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: 打包并发布
+    # macOS 14 的 runner 已于 2026-11-02 退役；macos-15 和 macos-26 都是 arm64。
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: 检出代码（完整历史 + tag）
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: 确定版本
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            echo "::error::手动运行必须填写 tag，例如 v0.1.0。"
+            exit 1
+          fi
+
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag 必须形如 v0.1.0，实际是 $TAG。"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+
+          # App 版本必须和 tag 一致，否则发出去的包看起来还是旧版本。
+          PLIST_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Info.plist)
+          if [ "$PLIST_VERSION" != "$VERSION" ]; then
+            echo "::error file=Info.plist::Info.plist 的版本是 $PLIST_VERSION，tag 是 $TAG。先改 Info.plist 并提交，再打 tag。"
+            exit 1
+          fi
+
+          git fetch --tags --force origin >/dev/null 2>&1 || true
+          if ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::error::远程没有 tag $TAG。"
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "### 发布 $TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 编译并跑自检
+        env:
+          PW_VERSION: ${{ steps.meta.outputs.version }}
+          PW_BUILD: ${{ github.run_number }}
+        run: ./build.sh test
+
+      - name: 打包 DMG / ZIP 并校验签名
+        env:
+          PW_VERSION: ${{ steps.meta.outputs.version }}
+          PW_BUILD: ${{ github.run_number }}
+          # 本机沙盒才需要 diskutil 那条路；runner 上用标准 hdiutil。
+          PW_DMG_METHOD: hdiutil
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+
+          ./build.sh dmg
+          ./build.sh dist
+
+          mkdir -p build/release
+          cp build/PrivacyWindow.dmg "build/release/PrivacyWindow-$VERSION.dmg"
+          cp build/PrivacyWindow.zip "build/release/PrivacyWindow-$VERSION.zip"
+          (
+            cd build/release
+            shasum -a 256 "PrivacyWindow-$VERSION.dmg" "PrivacyWindow-$VERSION.zip" > SHA256SUMS.txt
+          )
+
+          codesign --verify --deep --strict --verbose=2 build/PrivacyWindow.app
+          cat build/release/SHA256SUMS.txt
+
+      - name: 生成更新内容
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_notes.py \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --repo "${{ github.repository }}" \
+            --asset "build/release/PrivacyWindow-$VERSION.dmg" \
+            --asset "build/release/PrivacyWindow-$VERSION.zip" \
+            --output build/release/notes.md
+          cat build/release/notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 创建或更新 GitHub Release
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          FILES=(
+            "build/release/PrivacyWindow-$VERSION.dmg"
+            "build/release/PrivacyWindow-$VERSION.zip"
+            "build/release/SHA256SUMS.txt"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在：覆盖附件并更新说明。"
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+            gh release edit "$TAG" --title "隐私窗口 $VERSION" --notes-file build/release/notes.md
+          else
+            gh release create "$TAG" "${FILES[@]}" \
+              --title "隐私窗口 $VERSION" \
+              --notes-file build/release/notes.md \
+              --verify-tag
+          fi
+          echo "发布完成：${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
