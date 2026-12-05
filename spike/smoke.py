@@ -252,6 +252,9 @@ def phase_settings():
     frame = checks.get("statusItem", "")
     record("menu bar icon", "x" in frame and "missing" not in frame, "frame=" + frame)
     record("settings layout", checks.get("contentFits") == "ok", "fits=" + checks.get("contentFits", "?"))
+    # 新建覆盖层必须立刻套用当前设置，否则 dim.alphaValue 默认 1，整个屏幕会全黑
+    record("overlay dim follows setting at launch", checks.get("overlayDim") == "0.25",
+           "dim=" + checks.get("overlayDim", "?"))
     # 窗口比主屏高就会被裁掉底部
     visible = checks.get("settingsWindowSize", "0x0").split("x")
     record("settings window fits on screen", len(visible) == 2 and int(visible[1]) <= 1100,

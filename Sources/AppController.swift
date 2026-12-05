@@ -149,6 +149,7 @@ final class AppController {
                 "selfcheck: statusItem \(self.menuBar?.statusItemFrame.map { "\(Int($0.width))x\(Int($0.height))@\(Int($0.minX)),\(Int($0.minY))" } ?? "missing")",
                 "selfcheck: overlayWindows \(self.overlays.overlayWindowCount)",
                 "selfcheck: overlayIgnoresMouse \(self.overlays.allIgnoreMouse)",
+                "selfcheck: overlayDim \(String(format: "%.2f", Double(self.overlays.appliedDimAlpha ?? -1)))",
                 "selfcheck: clock \(self.clock.kind.rawValue) \(Int((self.clock.interval * 1000).rounded()))ms",
                 "selfcheck: hotkey \(self.hotKeyState)",
                 "selfcheck: launchAtLogin \(self.launchAtLoginState)",

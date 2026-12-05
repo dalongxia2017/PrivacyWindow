@@ -207,6 +207,8 @@ final class ScreenOverlay {
     /// 遮罩累计重画次数。稳定运行时只应在几何真的变化时增长。
     private(set) var maskRedraws = 0
     private(set) var shown = false
+    /// 当前暗化 alpha，调试自检用
+    var dimAlpha: CGFloat { dim.alphaValue }
 
     init(screen: NSScreen) {
         self.screen = screen
@@ -326,6 +328,9 @@ final class OverlayManager {
         (screens.values.reduce(0) { $0 + $1.maskRedraws }, 0, 0)
     }
 
+    /// 任一屏覆盖层上的暗化 alpha（所有屏应该一致），调试自检用
+    var appliedDimAlpha: CGFloat? { screens.values.first?.dimAlpha }
+
     /// `windows`：本帧的可处理窗口（z 序，前 → 后）；`focus`：保持清晰的窗口 id；
     /// `pausedScreens`：完全暂停覆盖的屏幕（例如上面有全屏 App）。
     func update(windows: [WindowInfo], focus: CGWindowID?, pausedScreens: Set<CGDirectDisplayID>) {
@@ -367,6 +372,9 @@ final class OverlayManager {
         screens = [:]
         for screen in NSScreen.screens {
             let overlay = ScreenOverlay(screen: screen)
+            // 新建的层必须立刻套用当前设置：`dim.alphaValue` 默认是 1，不套用就是全黑，
+            // 暗化滑块也失效。启动和插拔显示器都走这里。
+            overlay.applySettings(settings)
             screens[overlay.displayID] = overlay
         }
     }

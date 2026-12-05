@@ -24,6 +24,7 @@ macOS 菜单栏工具：鼠标悬停的窗口保持清晰，同屏其它普通�
 - 碰 AppKit 的代码必须在主线程。目前没有后台回调，但如果以后加了（例如 ScreenCaptureKit），回调里要先 `DispatchQueue.main.async`，否则会崩在 `NSWindow should only be instantiated on the main thread`（SCK 的 completion 在后台队列）。
 - **不要走“截屏 + 自己算模糊”的路线**（ScreenCaptureKit / Core Image）。它要屏幕录制权限，而实测截到的画面和屏幕上真正合成出来的不一致（alpha 为 0 的覆盖层被采成纯色，基线两次运行方差 1890 / 3586 不稳定）。`CGWindowListCreateImage` 在本 SDK 已经不可用（`Please use ScreenCaptureKit instead`）。
 - **不要把“材质”叫成“模糊强度”，也不要承诺强度可调。** 7 种系统材质的模糊程度一样（方差都 ≤ 11），只差色调。想加强效果只能加暗化。
+- 不必每次都推送远端，只有在用户要求同步的情况下推送。
 
 ## 设计依据（调研结论）
 
@@ -74,7 +75,7 @@ macOS 菜单栏工具：鼠标悬停的窗口保持清晰，同屏其它普通�
 | 覆盖层跟随移动窗口 | 8/8，最慢 184 ms（含截图耗时）；第八轮后最慢 136 ms | smoke 的 `overlay follows window` |
 | 遮罩重画（1800×1169 屏、5 个洞、1/4 分辨率） | 无羽化 0.160 ms；羽化 6/12/20/40 pt 都是 2.32–2.38 ms（与半径无关） | `MaskRenderer.image`，只在洞变化时调用 |
 | 帧间隔（4 s 采样） | `NSScreen.displayLink` P50 8.32 / P95 8.67 / max 16.70 ms；`Timer(1/60)` P50 16.67 / P95 16.70 / max 17.10 ms | `FrameClock` |
-| 设置窗口 | 480×823（含标题栏） | smoke 的 `settings window` |
+| 设置窗口 | 480×823（单屏，含标题栏；每多一块屏约 +20） | smoke 的 `settings window` |
 
 ### 权限对照（改代码前对照这张表）
 
@@ -232,16 +233,16 @@ OverlayManager.update(windows:focus:pausedScreens:) → 每屏 ScreenOverlay.upd
 - **`HotKey`** 用 Carbon 的 `RegisterEventHotKey`（零权限）。`HotKey.isValid` 要求要么带修饰键，要么是不产出字符的键（F 键、方向键、Home/End/PageUp/PageDown/Help）——否则打字就会触发。键名表 `HotKey.keyNames` 用 `kVK_*` 常量，**不要手写键码数字**。Carbon 的 `cmdKey` 等常量在 Swift 里是 `Int`，要先转 `UInt32`。
 - **`StageManager.Monitor`** 每 2 s 读一次偏好并缓存，不要每帧读（`CFPreferencesCopyAppValue` 没那么便宜，而且读的是别的进程的域）。
 - **`SettingsStore.overlayDimAlpha`**：低性能模式 = 隐藏 `NSVisualEffectView`，暗化取 `max(dimAlpha, lowPowerMinDim)`（`lowPowerMinDim = 0.5`）。用户把暗化调到 0 再开低性能，仍然要保证看不清。
-- **`IdleTracker`**（`IdleWatch.swift`）：`timeout <= 0` 永不静止；第一帧只记基线；鼠标位置变了（和上一帧逐点比较）或 `keyboardIdle < keyActiveWindow`(0.5 s) 就刷新 `lastActivityAt`；`now - lastActivityAt >= timeout` 即静止。静止期间 `AppController` 直接 `resolver.reset()`，所以是立即全模糊而不是淡出。默认关闭（`pw.idleTimeout = 0`）。预设 `[0, 10, 20, 30, 60, 120, 300]`，下拉框最后一项是「自定义…」，选中后同一行露出一个数字输入框（`idleField`，宽 86）。不在预设里的正值 = 手动输入的（`IdleTimeout.isCustom`）；`IdleTimeout.normalized` 取整并夹到 1 秒 – 24 小时（`customMax`），**不再**向预设靠拢；`IdleTimeout.parse` 只认正整数。从预设切到「自定义…」时先把输入框里现有的数（初始 `customDefault = 45`）写进设置，用户改了再覆盖；输入不合法时不改设置，`syncIdleControls()` 会把文字改回去。输入框和下拉框在同一行，所以窗口高度不变（仍 480×823）。只看鼠标是不够的：打字时鼠标不动，正在编辑的窗口不能被糊掉，所以键盘也算活动；读的是 `CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)`，零权限。滚动轮不移动光标也不算按键，所以只滚滚动轮仍会被判静止——已知，写进了 README 常见问题。
+- **`IdleTracker`**（`IdleWatch.swift`）：`timeout <= 0` 永不静止；第一帧只记基线；鼠标位置变了（和上一帧逐点比较）或 `keyboardIdle < keyActiveWindow`(0.5 s) 就刷新 `lastActivityAt`；`now - lastActivityAt >= timeout` 即静止。静止期间 `AppController` 直接 `resolver.reset()`，所以是立即全模糊而不是淡出。默认关闭（`pw.idleTimeout = 0`）。预设 `[0, 10, 20, 30, 60, 120, 300]`，下拉框最后一项是「自定义…」，选中后同一行露出一个数字输入框（`idleField`，宽 86）。不在预设里的正值 = 手动输入的（`IdleTimeout.isCustom`）；`IdleTimeout.normalized` 取整并夹到 1 秒 – 24 小时（`customMax`），**不再**向预设靠拢；`IdleTimeout.parse` 只认正整数。从预设切到「自定义…」时先把输入框里现有的数（初始 `customDefault = 45`）写进设置，用户改了再覆盖；输入不合法时不改设置，`syncIdleControls()` 会把文字改回去。输入框和下拉框在同一行，所以窗口高度不变（单屏仍约 480×823）。只看鼠标是不够的：打字时鼠标不动，正在编辑的窗口不能被糊掉，所以键盘也算活动；读的是 `CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)`，零权限。滚动轮不移动光标也不算按键，所以只滚滚动轮仍会被判静止——已知，写进了 README 常见问题。
 - **`FocusResolver`** 是 struct，`debounce <= 0` 时立即切换；候选窗口消失（`existing` 不含）时立即清空，不防抖。
-- **每屏一整层，不切块。** `ScreenOverlay` 是一个全屏窗口（level = `CGWindowLevelForKey(.floatingWindow) + 1`，`collectionBehavior` 含 `.canJoinAllSpaces .fullScreenAuxiliary .stationary .ignoresCycle`），里面一个铺满的 `NSVisualEffectView`（`.behindWindow` + `.active`）和一个黑色暗化 view，各自的 `layer.mask` 指向同一张遮罩位图：不透明 = 模糊，透明 = 清晰。窗口一创建就 `orderFront`，之后只改遮罩和整层的 alpha（`animator()`）。
+- **每屏一整层，不切块。** `ScreenOverlay` 是一个全屏窗口（level = `CGWindowLevelForKey(.floatingWindow) + 1`，`collectionBehavior` 含 `.canJoinAllSpaces .fullScreenAuxiliary .stationary .ignoresCycle`），里面一个铺满的 `NSVisualEffectView`（`.behindWindow` + `.active`）和一个黑色暗化 view，各自的 `layer.mask` 指向同一张遮罩位图：不透明 = 模糊，透明 = 清晰。窗口一创建就 `orderFront`，之后只改遮罩和整层的 alpha（`animator()`）。**新建层后必须立刻 `applySettings`**（`OverlayManager.rebuildScreens` 里做）：`dim.alphaValue` 的默认值是 1，不套用设置就会整屏全黑，暗化滑块也失效；启动和插拔显示器都走这条路径。
 - **`ClearRegion.rects(windows:focus:)` + `desktopRects(screens:windows:)`** 是唯一决定“哪里清晰”的地方。窗口洞有三类：`alwaysClear` 窗口整块；`ignored` 窗口（白名单、白名单反转时列表外的 App、宽或高 < `minSize` 的窗口）和焦点窗口只取 `RegionMath.subtract(自己的矩形, z 序在它上面的所有窗口矩形)`，也就是**露出来的部分**。不要改成整块矩形：焦点是几乎铺满屏幕的窗口时，压在它上面的小窗会跟着清晰（smoke 的 focus × 5 全挂，实测过）。桌面洞是第四类、也是无条件的一类：每块屏幕的可见区域减去所有窗口的 bounds（`desktopRects`），所以桌面文件永远可见，窗口压住桌面的那块仍然照常模糊；没有开关。
 - **`RegionMath.subtract(rect, holes)`** 按洞的左右边竖切、再按上下边分段，返回互不重叠的矩形；`ClearRegion.covered(rects, by:)` 算一个矩形落在这些洞里的面积（竖条 + y 区间并集），测试里用它断言面积而不是块数。
 - **`MaskRenderer.image(screenSize:holes:feather:)`**：`CGContext` alphaOnly 灰度位图，`scale = 0.25`，**位图坐标 = 屏幕本地 NS 坐标（原点左下）× scale，不需要翻转**（探针验证过：洞画在 NS y=300 → 目标窗口左半清晰；画在 y=700 → 仍模糊）。羽化是在 `context.data` 上原地做的 3 遍盒式模糊（滑动窗口，屏幕外当不透明，所以四边不会被磨薄）。成本：无羽化 0.16 ms/次，带羽化 2.3 ms/次，与半径无关；只在洞的几何变化超过 0.5 pt 时重画（`ClearRegion.isSame`）。
 - **不要用 `NSVisualEffectView.maskImage` 画洞**：它按设备像素 1:1 解释图片，1800×1169 px 的图在 2x 屏上只盖住左下 1/4，小洞看起来“不生效”。要用 2x 位图才对得上。`layer.mask` 没有这个问题。
 - **不要用 Core Image 做羽化**：`CIGaussianBlur` + `CIContext()` 在 `--selftest` 这种没有窗口的进程里初始化 Metal 会崩（栈顶 `_MTLBinaryArchive loadFromURL`）。
 - **`FrameClock`**：`start(interval:handler:)`，`interval >= 0.1` 或 `allowDisplayLink == false` 或拿不到屏幕 → `Timer`；否则 `NSScreen.screens.first.displayLink(target:selector:)`，回调里 `now - lastFire < interval * 0.8` 就跳帧。`AppController.tickInterval` = 开着时 `1/120`、关着时 `0.25`。实测 displayLink 帧间隔 P50 8.3 / P95 8.7 ms，Timer P50 16.7 / P95 17.6 ms。
-- **设置窗口**用 `NSStackView` 代码布局，四边都有约束，窗口按 `contentView.fittingSize` 定尺寸（最小 480×590），当前实测 480×823（含标题栏，白名单反转勾上时再高约 14）；加了新行后要确认它仍放得进 1169 高的屏幕（smoke 的 `settings window fits on screen`）。
+- **设置窗口**用 `NSStackView` 代码布局，四边都有约束，窗口按 `contentView.fittingSize` 定尺寸（最小 480×590），当前实测 480×823（单屏，含标题栏；每多一块屏约 +20，白名单反转勾上时再高约 14）；加了新行后要确认它仍放得进 1169 高的屏幕（smoke 的 `settings window fits on screen`）。
 - **菜单栏**在 `AppController.start()` 里创建，不在 `init` 里——init 阶段 `self` 还没初始化完，闭包不能捕获它。
 
 ### 调试参数（只在命令行显式传入时生效）
